@@ -159,7 +159,7 @@ module ShardsModified
     path = path.chomp('/')
     return nil if host.empty? || path.empty?
     # split the repo path so File.join produces the native separator on Windows
-    File.join(shards_cache, host, path.split('/'))
+    File.join([shards_cache, host] + path.split('/'))
   end
 
   # ------------------------------------------------------------------
