@@ -56,9 +56,10 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
+          # ./ prefix: bash must run the local file, not search PATH
           bin=are_shards_modified
           [ -f "$bin.exe" ] && bin="$bin.exe"
-          "$bin" --version
+          ./"$bin" --version
 
       - name: Verify artifact (ELF / Mach-O / PE magic bytes)
         shell: bash

@@ -158,7 +158,8 @@ module ShardsModified
     host = host.sub(/\Agit@/, "")
     path = path.chomp('/')
     return nil if host.empty? || path.empty?
-    File.join(shards_cache, host, path)
+    # split the repo path so File.join produces the native separator on Windows
+    File.join(shards_cache, host, path.split('/'))
   end
 
   # ------------------------------------------------------------------

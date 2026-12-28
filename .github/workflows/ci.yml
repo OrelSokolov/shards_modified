@@ -38,7 +38,9 @@ jobs:
       - name: Build + smoke test
         shell: bash
         run: |
-          crystal build --no-color src/are_shards_modified.cr -o bin/are_shards_modified
-          bin=bin/are_shards_modified
-          [ -f "$bin.exe" ] && bin="$bin.exe"
-          "$bin" --version
+          # bin/ is gitignored — create it before the linker writes into it
+          mkdir -p bin
+          out=bin/are_shards_modified
+          [ "$RUNNER_OS" = "Windows" ] && out=bin/are_shards_modified.exe
+          crystal build --no-color src/are_shards_modified.cr -o "$out"
+          "$out" --version
