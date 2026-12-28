@@ -209,15 +209,20 @@ module ShardsModified
     end
   end
 
-  # `git ls-tree -r <revision>` of a cache repository: path -> entry.
-  # Submodule entries are skipped (not plain tree blobs).
+  # `git ls-tree -r -z <revision>` of a cache repository: path -> entry.
+  # Submodule entries are skipped (not plain tree blobs). -z separates
+  # records with NUL and prints paths raw — without it git quotes
+  # non-ASCII names (core.quotepath) as "a/\320\241..." octal escapes,
+  # which then never match the raw names walk_tree reads from disk
+  # and show up as a phantom removed+added pair.
   def self.cache_tree(repo_dir : String, revision : String) : Hash(String, TreeEntry)?
-    output = run_git(repo_dir, "ls-tree", "-r", revision)
+    output = run_git(repo_dir, "ls-tree", "-r", "-z", revision)
     return nil unless output
     tree = {} of String => TreeEntry
-    output.each_line do |line|
+    output.split('\0').each do |record|
+      next if record.empty?
       # "<mode> <type> <sha>\t<path>"
-      next unless match = line.match(/\A(\d{6}) (?:blob|commit) ([0-9a-f]{40})\t(.+)\z/)
+      next unless match = record.match(/\A(\d{6}) (?:blob|commit) ([0-9a-f]{40})\t(.+)\z/m)
       next if match[1] == "160000" # submodule
       tree[match[3]] = TreeEntry.new(match[1], match[2])
     end
@@ -341,7 +346,7 @@ module ShardsModified
       code = line[0, 2]
       path = line[3..].strip
       if path.size >= 2 && path.starts_with?('"') && path.ends_with?('"')
-        path = path[1...-1]
+        path = unescape_git_path(path[1...-1])
       end
       change =
         if code.starts_with?('?') || code.starts_with?('A')
@@ -354,6 +359,33 @@ module ShardsModified
       changes << FileChange.new(change, path)
     end
     changes
+  end
+
+  # Unescape the body of a git-quoted path (the core.quotepath=on
+  # format `git status --porcelain` prints for non-ASCII names):
+  # \NNN octal byte sequences, \\ and \". ls-tree is read with -z, so
+  # only porcelain lines carry quoting.
+  private def self.unescape_git_path(quoted : String) : String
+    return quoted unless quoted.includes?('\\')
+    src = quoted.to_slice
+    bytes = [] of UInt8
+    i = 0
+    while i < src.size
+      byte = src[i]
+      if byte == 92 && i + 3 < src.size &&
+         (48 <= src[i + 1] <= 55) && (48 <= src[i + 2] <= 55) && (48 <= src[i + 3] <= 55)
+        octal = (src[i + 1] - 48) * 64 + (src[i + 2] - 48) * 8 + (src[i + 3] - 48)
+        bytes << octal.to_u8
+        i += 4
+      elsif byte == 92 && i + 1 < src.size
+        bytes << src[i + 1]
+        i += 2
+      else
+        bytes << byte
+        i += 1
+      end
+    end
+    String.new(bytes.to_unsafe, bytes.size)
   end
 
   # ------------------------------------------------------------------

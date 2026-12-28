@@ -145,6 +145,17 @@ describe ShardsModified do
       changes.map(&.label).should eq(["modified", "added", "removed"])
       changes.map(&.path).should eq(["src/a.cr", "new.txt", "gone.cr"])
     end
+
+    it "unescapes quoted non-ASCII paths" do
+      # git quotes/octal-escapes them: \320\274 is UTF-8 for "м"
+      changes = ShardsModified.parse_status(%( M "a\\320\\274b.html"\n))
+      changes.first.path.should eq("aмb.html")
+    end
+
+    it "keeps escaped backslashes and quotes in paths" do
+      changes = ShardsModified.parse_status(" M \"a\\\\b\\\"c.txt\"\n")
+      changes.first.path.should eq("a\\b\"c.txt")
+    end
   end
 
   describe "check" do
@@ -179,6 +190,33 @@ describe ShardsModified do
         changes.map(&.path).should contain("hello.cr")
         changes.map(&.path).should contain("notes.txt")
         changes.map(&.path).should contain("nested/deep.txt")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "treats a non-ASCII file name as clean (no phantom rename)" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        # The same unicode-named file in the remote tag and the installed
+        # copy: git prints it quoted+octal-escaped in ls-tree/status
+        # output, which used to surface as removed+added of the same file.
+        name = "страница.html"
+        File.write(File.join(root, "remote", "nested", name), "<html></html>\n")
+        File.write(File.join(project, "lib", "widget", "nested", name), "<html></html>\n")
+        remote = File.join(root, "remote")
+        git(remote, "add", ".")
+        git(remote, "commit", "--quiet", "-m", "unicode file")
+        git(remote, "tag", "-f", "v1.2.3")
+        git(File.join(root, "cache", "example.com", "acme", "widget.git"),
+          "fetch", "--quiet", "--force", remote, "refs/tags/v1.2.3:refs/tags/v1.2.3")
+
+        report = ShardsModified.check(project)
+        report.checks.first.status.should eq(ShardsModified::Status::Clean)
+        report.checks.first.changes.should be_empty
+        report.modified.should be_empty
       ensure
         ShardsModified.cache_root = nil
         FileUtils.rm_rf(root)
