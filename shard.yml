@@ -1,0 +1,13 @@
+name: shards_modified
+version: 0.1.0
+authors:
+  - Oleg Sokolov <orelcokolov@gmail.com>
+description: Reports which Crystal shards in lib/ are locally modified and differ from their locked remote versions
+license: MIT
+
+crystal: ">= 1.9.0"
+
+# carat delivery contract (https://github.com/OrelSokolov/carat.cr):
+# `carat install OrelSokolov/shards_modified` builds/downloads this binary.
+binaries:
+  - are_shards_modified

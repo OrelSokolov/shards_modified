@@ -1,0 +1,109 @@
+name: release
+
+# Prebuilt binaries as GitHub release assets, named by the carat convention
+# {name}-{version}-{os}-{arch}.tar.gz | .zip with a {asset}.sha256 sidecar
+# (https://github.com/OrelSokolov/carat.cr): `carat install
+# OrelSokolov/shards_modified` then downloads the binary instead of
+# compiling. The archive carries the binary named as in binaries:
+# (are_shards_modified).
+#
+# ubuntu-22.04 keeps the glibc baseline low — glibc is forward-compatible,
+# so the binary runs on newer distros too. macos-latest is an arm64 runner.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # softprops/action-gh-release uploads release assets
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: windows-latest, target: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update apt indexes (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build release binary
+        shell: bash
+        env:
+          # carat injects the same variable — embed the release tag into
+          # the binary's --version output.
+          SHARD_VERSION: ${{ github.ref_name }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then bin=are_shards_modified.exe; else bin=are_shards_modified; fi
+          crystal build --release --no-color src/are_shards_modified.cr -o "$bin"
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          bin=are_shards_modified
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --version
+
+      - name: Verify artifact (ELF / Mach-O / PE magic bytes)
+        shell: bash
+        run: |
+          # od pads bytes differently on BSD (macOS) and GNU (linux/windows)
+          # runners, and Git Bash pipes are untrustworthy for binary — read
+          # the first 4 bytes with PowerShell on Windows, od elsewhere.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            want="4d5a9000" # PE: MZ + DOS stub padding
+            got="$(powershell -NoProfile -Command \
+              "\$b=[System.IO.File]::ReadAllBytes('are_shards_modified.exe'); '{0:x2}{1:x2}{2:x2}{3:x2}' -f \$b[0],\$b[1],\$b[2],\$b[3]")"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            want="cffaedfe" # Mach-O 64
+            got="$(head -c 4 are_shards_modified | od -An -tx1 | tr -cd '0-9a-f')"
+          else
+            want="7f454c46" # ELF
+            got="$(head -c 4 are_shards_modified | od -An -tx1 | tr -cd '0-9a-f')"
+          fi
+          if [ "$got" != "$want" ]; then
+            echo "::error::magic bytes: got '$got', want '$want'"
+            exit 1
+          fi
+
+      - name: Pack asset + sha256 sidecar
+        shell: bash
+        run: |
+          # version from shard.yml (not the v-prefixed tag) — the canonical
+          # convention name, matched by carat's asset matching.
+          version="$(grep -E '^version:' shard.yml | head -1 | awk '{print $2}')"
+          asset="shards_modified-${version}-${{ matrix.target }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            asset="$asset.zip"
+            powershell -NoProfile -Command \
+              "Compress-Archive -Path are_shards_modified.exe -DestinationPath '$asset' -Force"
+          else
+            asset="$asset.tar.gz"
+            tar czf "$asset" are_shards_modified
+          fi
+          # sha256sum ships with Git Bash on the Windows runner too
+          sha256sum "$asset" > "${asset}.sha256"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            shards_modified-*.tar.gz
+            shards_modified-*.tar.gz.sha256
+            shards_modified-*.zip
+            shards_modified-*.zip.sha256

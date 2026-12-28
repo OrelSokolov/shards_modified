@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  spec:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Refresh apt indexes before install-crystal: the ubuntu runner image
+      # ships a stale mirror list and the action's apt-get 404s without it.
+      - name: Update apt indexes (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install shards
+        run: shards install
+
+      - name: Spec
+        run: crystal spec --no-color
+
+      - name: Build + smoke test
+        shell: bash
+        run: |
+          crystal build --no-color src/are_shards_modified.cr -o bin/are_shards_modified
+          bin=bin/are_shards_modified
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          "$bin" --version
