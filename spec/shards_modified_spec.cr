@@ -456,7 +456,7 @@ describe ShardsModified do
       end
     end
 
-    it "skips hidden directories, symlinks and lib/" do
+    it "skips hidden directories, symlinks, lib/ and other dependency directories" do
       root = tmpdir
       begin
         lock = "version: 2.0\nshards: {}\n"
@@ -468,6 +468,11 @@ describe ShardsModified do
         dep = File.join(root, "app", "lib", "dep")
         Dir.mkdir_p(dep)
         File.write(File.join(dep, "shard.lock"), lock)
+
+        # the same inside another package manager's install directory
+        node_module = File.join(root, "app", "node_modules", "dep")
+        Dir.mkdir_p(node_module)
+        File.write(File.join(node_module, "shard.lock"), lock)
 
         real = File.join(root, "real")
         Dir.mkdir_p(real)
@@ -505,12 +510,33 @@ describe ShardsModified do
       root, project = fixture_project
       begin
         ShardsModified.cache_root = File.join(root, "cache")
-        nested = File.join(project, "vendor", "inner")
+        nested = File.join(project, "sub", "inner")
         Dir.mkdir_p(nested)
         File.write(File.join(nested, "shard.lock"), "version: 2.0\nshards: {}\n")
 
         scan = ShardsModified.scan(project, depth: 0)
         scan.reports.map(&.project_dir).should eq([project])
+        # the nested project exists - depth 0 is what keeps it out
+        ShardsModified.find_projects(project, 2).should contain(nested)
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "re-verifies every project even when they share a shard" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        app2 = add_clean_project(root, "app2")
+        ShardsModified.scan(root).modified.should be_empty
+
+        # Same cache, same version - only the pristine tree may be
+        # reused, never the verdict of a previous project.
+        File.write(File.join(app2, "lib", "widget", "hello.cr"), "puts 42\n")
+        scan = ShardsModified.scan(root)
+        scan.reports.find(&.project_dir.==(project)).not_nil!.modified.should be_empty
+        scan.reports.find(&.project_dir.==(app2)).not_nil!.modified.map(&.name).should eq(["widget"])
       ensure
         ShardsModified.cache_root = nil
         FileUtils.rm_rf(root)
@@ -642,6 +668,42 @@ describe ShardsModified do
         text.should contain("ok        #{project}")
         text.should contain("error     #{broken} - cannot parse")
         text.should contain("all 2 projects match their locked remote versions (1 could not be checked)")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "lists only modified and extra shards of a scan, summing up the rest" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        partial = add_clean_project(root, "app2")
+        File.write(File.join(partial, "shard.lock"), <<-LOCK)
+        version: 2.0
+        shards:
+          widget:
+            git: https://example.com/acme/widget.git
+            version: 1.2.3
+          nocache:
+            git: https://example.com/acme/nocache.git
+            version: 0.1.0
+          absent:
+            git: https://example.com/acme/absent.git
+            version: 0.2.0
+        LOCK
+        Dir.mkdir_p(File.join(partial, "lib", "nocache")) # installed, but no cache for it
+        File.write(File.join(project, "lib", "widget", "hello.cr"), "puts 42\n")
+        Dir.mkdir(File.join(project, "lib", "rogue"))
+
+        text = ShardsModified.format(ShardsModified.scan(root))
+        text.should contain("MODIFIED  #{project} (shard.lock: 2 shards)")
+        text.should contain("    MODIFIED  widget (1.2.3)")
+        text.should contain("    extra     rogue - not in shard.lock")
+        text.should contain("unverified #{partial} (shard.lock: 3 shards) - nocache: no shards cache, 1 shard not installed")
+        # neither the unverified nor the missing shard gets a line of its own
+        text.should_not contain("nocache (0.1.0)")
+        text.should_not contain("missing")
       ensure
         ShardsModified.cache_root = nil
         FileUtils.rm_rf(root)

@@ -209,10 +209,26 @@ module ShardsModified
     status.success? ? output.to_s.strip : nil
   end
 
+  # Memoized across the projects of a scan: many projects lock the same
+  # shard at the same version, so its commit and pristine tree are
+  # resolved and read from the cache once instead of once per project.
+  # Only hits are cached - a miss may still be repaired by a fetch.
+  @@revisions = {} of {String, String} => String              # {repo, version} -> commit
+  @@trees = {} of {String, String} => Hash(String, TreeEntry) # {repo, commit} -> tree
+
   # Resolve the locked version to a commit sha inside a git repository
   # (the shards cache, or a full clone). nil when not resolvable.
   def self.resolve_revision(repo_dir : String, dep : Dependency) : String?
     return nil unless Dir.exists?(repo_dir)
+    key = {repo_dir, dep.version}
+    @@revisions[key]? || begin
+      sha = lookup_revision(repo_dir, dep)
+      @@revisions[key] = sha if sha
+      sha
+    end
+  end
+
+  private def self.lookup_revision(repo_dir : String, dep : Dependency) : String?
     if commit = dep.pinned_commit
       run_git(repo_dir, "cat-file", "-e", "#{commit}^{commit}") ? commit : nil
     else
@@ -239,12 +255,22 @@ module ShardsModified
   end
 
   # `git ls-tree -r -z <revision>` of a cache repository: path -> entry.
+  # A commit's tree is immutable, so the memo never goes stale.
   # Submodule entries are skipped (not plain tree blobs). -z separates
   # records with NUL and prints paths raw — without it git quotes
   # non-ASCII names (core.quotepath) as "a/\320\241..." octal escapes,
   # which then never match the raw names walk_tree reads from disk
   # and show up as a phantom removed+added pair.
   def self.cache_tree(repo_dir : String, revision : String) : Hash(String, TreeEntry)?
+    key = {repo_dir, revision}
+    @@trees[key]? || begin
+      tree = read_tree(repo_dir, revision)
+      @@trees[key] = tree if tree
+      tree
+    end
+  end
+
+  private def self.read_tree(repo_dir : String, revision : String) : Hash(String, TreeEntry)?
     output = run_git(repo_dir, "ls-tree", "-r", "-z", revision)
     return nil unless output
     tree = {} of String => TreeEntry
@@ -514,11 +540,17 @@ module ShardsModified
     Scan.new(dir, depth, reports, errors)
   end
 
+  # Directories that hold installed dependencies rather than the user's
+  # own projects: shards' lib/ and the install directories of the package
+  # managers commonly found next to Crystal code. Walking them is pure
+  # overhead - node_modules/ alone can hold tens of thousands of entries.
+  SKIP_DIRS = {"lib", "node_modules", "bower_components", "vendor", "deps", "Pods"}
+
   # Every Crystal project (a directory holding shard.lock or
   # lib/.shards.info) under `root`, itself included, down to `depth`
-  # levels below it. Hidden directories, symlinks and lib/ directories
-  # (where shards installs its dependencies - copies, not projects) are
-  # not searched. The result follows sorted path order.
+  # levels below it. Hidden directories, symlinks and SKIP_DIRS are
+  # not searched. The result is in depth-first order with the children
+  # of every directory sorted.
   def self.find_projects(root : String, depth : Int32 = DEFAULT_DEPTH) : Array(String)
     projects = [] of String
     collect_projects(File.expand_path(root), depth, projects)
@@ -531,10 +563,12 @@ module ShardsModified
     return if depth <= 0
 
     Dir.children(dir).sort.each do |name|
-      next if name.starts_with?('.') || name == "lib"
+      next if name.starts_with?('.') || SKIP_DIRS.includes?(name)
+      # one lstat per entry: symlinks are never followed, so the type
+      # of the link itself is what matters (not what it points at)
       path = File.join(dir, name)
-      next if File.symlink?(path)
-      next unless Dir.exists?(path)
+      info = File.info?(path, follow_symlinks: false)
+      next unless info && info.type.directory?
       collect_projects(path, depth - 1, projects)
     end
   rescue File::Error
@@ -757,8 +791,10 @@ module ShardsModified
     end
   end
 
-  # A scan of several projects: one status line per project, then the
-  # shards that need attention (clean and path-dep ones are not listed).
+  # A scan of several projects: one status line per project, then only
+  # its modified and extra shards (clean, path-dep, missing and
+  # unverified ones are not listed; the latter two are summed up on the
+  # project line).
   # A scan that checked exactly one project keeps the classic
   # single-project layout of `format(report)`.
   def self.format(scan : Scan, quiet : Bool = false, color : Bool = false) : String
@@ -811,7 +847,10 @@ module ShardsModified
     report.checks.all? { |check| check.status == Status::Clean || check.status == Status::PathDep }
   end
 
-  # One project of a multi-project scan.
+  # One project of a multi-project scan: a status line, then only the
+  # shards worth a look - the modified and the extra ones. Shards that
+  # are merely not installed or could not be verified are summed up on
+  # the status line instead of getting a line each.
   private def self.show_project(io, report : Report, color : Bool) : Nil
     word, code =
       if report.modified.any?
@@ -825,10 +864,13 @@ module ShardsModified
     if lock_path = report.lock_path
       io << " (" << File.basename(lock_path) << ": " << report.checks.size << " shards)"
     end
+    unless (notes = project_notes(report)).empty?
+      io << " - " << notes.join(", ")
+    end
     io << '\n'
 
     report.checks.each do |check|
-      next if check.status == Status::Clean || check.status == Status::PathDep
+      next unless check.modified? || check.status == Status::Extra
       detail_code = check.modified? ? ANSI[:red] : ANSI[:yellow]
       io << "    " << paint(color, detail_code, pad(STATUS_WORDS[check.status], 9)) << ' ' << check.name
       if version = check.version
@@ -844,6 +886,25 @@ module ShardsModified
         io << "      " << pad("remote:", 12) << remote_note << '\n'
       end
     end
+  end
+
+  # The shards a scan does not list one by one: the unverified ones with
+  # the reason why, and how many are not installed.
+  private def self.project_notes(report : Report) : Array(String)
+    notes = [] of String
+    unverified = report.checks.select do |check|
+      check.status == Status::NoCache || check.status == Status::NoRevision
+    end
+    unless unverified.empty?
+      notes << unverified.map { |check| "#{check.name}: #{unverified_reason(check)}" }.join(", ")
+    end
+    missing = report.checks.count { |check| check.status == Status::Missing }
+    notes << "#{missing} shard#{missing == 1 ? "" : "s"} not installed" if missing > 0
+    notes
+  end
+
+  private def self.unverified_reason(check : ShardCheck) : String
+    check.status == Status::NoCache ? "no shards cache" : "locked version not found"
   end
 
   private def self.show_changes(io, changes : Array(FileChange), color : Bool,

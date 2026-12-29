@@ -76,22 +76,25 @@ $ are_shards_modified --deep 3 ~/code
     MODIFIED  highlight_cr (0.1.2)
       modified:  src/highlight.cr
   ok        /home/dev/code/site (shard.lock: 5 shards)
-  unverified /home/dev/code/legacy (shard.lock: 2 shards)
-    unverified  pg (0.27.0) - no shards cache for it - cannot verify (run shards install, or try --remote)
+  unverified /home/dev/code/legacy (shard.lock: 3 shards) - pg: no shards cache, 1 shard not installed
   error     /home/dev/code/broken - cannot parse shard.lock: did not find expected node content …
 
 1 of 4 projects modified (1 unverified, 1 could not be checked)
 ```
 
 One line per project — `MODIFIED`, `ok` or `unverified` — followed by
-only the shards that need attention; a project whose `shard.lock` cannot
-be read is reported as `error` and the scan goes on. With `-q` each
-modified shard is printed as `<project dir>: <shard>`. A run that finds
-exactly one project keeps the single-project layout shown above.
+only the shards that need a look: the modified and the extra ones. Shards
+that are merely not installed or could not be verified are summed up on the
+project line instead of getting a line each (`are_shards_modified <project>`
+shows them in full). A project whose `shard.lock` cannot be read is
+reported as `error` and the scan goes on. With `-q` each modified shard is
+printed as `<project dir>: <shard>`. A run that finds exactly one project
+keeps the single-project layout shown above.
 
-Hidden directories, symlinks and `lib/` directories (where shards installs
-its dependencies — copies, not projects) are not searched. `--deep 0`
-checks only the given directory itself.
+Hidden directories, symlinks and the directories package managers install
+their dependencies into — `lib/`, `node_modules/`, `vendor/`, `bower_components/`,
+`deps/`, `Pods/` — are not searched; they hold copies, not projects.
+`--deep 0` checks only the given directory itself.
 
 ## How it works
 
