@@ -24,8 +24,10 @@ $ are_shards_modified
 2 of 3 shards modified
 ```
 
-Runs in the current directory, or in the directory given as an argument.
-Zero dependencies, zero network by default, read-only.
+Runs in the current directory, or in the directory given as an argument,
+and searches it recursively for Crystal projects — by default up to 5
+levels deep (`--deep N`; `0` checks only the directory itself). Zero
+dependencies, zero network by default, read-only.
 
 ## Usage
 
@@ -34,17 +36,18 @@ $ are_shards_modified [directory] [options]
 
     -r, --remote   Also check the live remotes via git ls-remote (network)
     -q, --quiet    Print only the names of modified shards
+    -d, --deep N   Search N levels below the directory (default: 5, 0 = only the directory itself)
     -h, --help     Show help
     -v, --version  Print version
 ```
 
 Exit codes make it scriptable (CI guards, git hooks, sanity checks):
 
-| Code | Meaning                                        |
-| ---- | ---------------------------------------------- |
-| 0    | all shards match their locked remote versions  |
-| 1    | at least one shard is modified                 |
-| 2    | error: not a project, bad arguments, no git …  |
+| Code | Meaning                                                              |
+| ---- | -------------------------------------------------------------------- |
+| 0    | all shards match their locked remote versions                        |
+| 1    | at least one shard is modified                                       |
+| 2    | error: not a project, bad arguments, no git, a project that could not be checked … |
 
 `--remote` adds one `git ls-remote` call per shard and reports when the
 remote itself has moved — a newer release than the locked version, a moved
@@ -54,6 +57,41 @@ tag, or a default branch that left a commit-pinned dependency behind:
   ok        goban (1.8.0+git.commit.b076fb4e)
     remote:     remote HEAD is 7f81e24, pin is b076fb4
 ```
+
+## Recursive search
+
+The directory is scanned for Crystal projects — directories holding a
+`shard.lock` or a `lib/.shards.info` — down to `--deep` levels below it
+(the directory itself is level 0), so `are_shards_modified ~` answers
+"what did I patch anywhere under home?" in one go:
+
+```console
+$ are_shards_modified --deep 3 ~/code
+/home/dev/code - 4 projects, searched up to 3 levels deep
+
+  MODIFIED  /home/dev/code/myproject (shard.lock: 3 shards)
+    MODIFIED  goban (1.8.0+git.commit.b076fb4e)
+      modified:  src/goban.cr
+      added:     NOTES.md
+    MODIFIED  highlight_cr (0.1.2)
+      modified:  src/highlight.cr
+  ok        /home/dev/code/site (shard.lock: 5 shards)
+  unverified /home/dev/code/legacy (shard.lock: 2 shards)
+    unverified  pg (0.27.0) - no shards cache for it - cannot verify (run shards install, or try --remote)
+  error     /home/dev/code/broken - cannot parse shard.lock: did not find expected node content …
+
+1 of 4 projects modified (1 unverified, 1 could not be checked)
+```
+
+One line per project — `MODIFIED`, `ok` or `unverified` — followed by
+only the shards that need attention; a project whose `shard.lock` cannot
+be read is reported as `error` and the scan goes on. With `-q` each
+modified shard is printed as `<project dir>: <shard>`. A run that finds
+exactly one project keeps the single-project layout shown above.
+
+Hidden directories, symlinks and `lib/` directories (where shards installs
+its dependencies — copies, not projects) are not searched. `--deep 0`
+checks only the given directory itself.
 
 ## How it works
 

@@ -52,6 +52,24 @@ private def fixture_project
   {root, project}
 end
 
+# A second project next to the fixture one, locked to the same widget
+# tag and installed pristine - clean unless a test modifies it.
+private def add_clean_project(root : String, name : String) : String
+  project = File.join(root, name)
+  widget = File.join(project, "lib", "widget")
+  Dir.mkdir_p(File.join(widget, "nested"))
+  File.write(File.join(project, "shard.lock"), <<-LOCK)
+  version: 2.0
+  shards:
+    widget:
+      git: https://example.com/acme/widget.git
+      version: 1.2.3
+  LOCK
+  File.write(File.join(widget, "hello.cr"), "puts 1\n")
+  File.write(File.join(widget, "nested", "deep.txt"), "deep\n")
+  project
+end
+
 describe ShardsModified do
   describe "read_lock" do
     it "parses git dependencies from shard.lock" do
@@ -389,7 +407,156 @@ describe ShardsModified do
     {% end %}
   end
 
+  describe "find_projects" do
+    it "finds projects down to the given depth" do
+      root = tmpdir
+      begin
+        deep = File.join(root, "a", "b", "c", "d", "e")
+        Dir.mkdir_p(deep)
+        File.write(File.join(deep, "shard.lock"), "version: 2.0\nshards: {}\n")
+
+        ShardsModified.find_projects(root, 5).should eq([deep])
+        ShardsModified.find_projects(root, 4).should be_empty
+        ShardsModified.find_projects(deep, 0).should eq([deep])
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "includes the root itself and returns sorted paths" do
+      root = tmpdir
+      begin
+        lock = "version: 2.0\nshards: {}\n"
+        File.write(File.join(root, "shard.lock"), lock)
+        ["b", "a/x", "a"].each do |name|
+          Dir.mkdir_p(File.join(root, name))
+          File.write(File.join(root, name, "shard.lock"), lock)
+        end
+
+        ShardsModified.find_projects(root, 2).should eq([
+          root,
+          File.join(root, "a"),
+          File.join(root, "a", "x"),
+          File.join(root, "b"),
+        ])
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "detects projects by lib/.shards.info" do
+      root = tmpdir
+      begin
+        project = File.join(root, "legacy")
+        Dir.mkdir_p(File.join(project, "lib"))
+        File.write(File.join(project, "lib", ".shards.info"), "version: 1.0\nshards: {}\n")
+        ShardsModified.find_projects(root, 3).should eq([project])
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "skips hidden directories, symlinks and lib/" do
+      root = tmpdir
+      begin
+        lock = "version: 2.0\nshards: {}\n"
+        hidden = File.join(root, ".hidden")
+        Dir.mkdir_p(hidden)
+        File.write(File.join(hidden, "shard.lock"), lock)
+
+        # an installed dependency that happens to carry a shard.lock
+        dep = File.join(root, "app", "lib", "dep")
+        Dir.mkdir_p(dep)
+        File.write(File.join(dep, "shard.lock"), lock)
+
+        real = File.join(root, "real")
+        Dir.mkdir_p(real)
+        File.write(File.join(real, "shard.lock"), lock)
+        File.symlink(real, File.join(root, "linked"))
+
+        ShardsModified.find_projects(root, 5).should eq([real])
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
+  describe "scan" do
+    it "checks every project found under the root" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        app2 = add_clean_project(root, "app2")
+        File.write(File.join(project, "lib", "widget", "hello.cr"), "puts 42\n")
+
+        scan = ShardsModified.scan(root)
+        scan.root.should eq(root)
+        scan.depth.should eq(ShardsModified::DEFAULT_DEPTH)
+        scan.reports.map(&.project_dir).should eq([app2, project])
+        scan.modified.map(&.name).should eq(["widget"])
+        scan.errors.should be_empty
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "checks only the directory itself with depth 0" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        nested = File.join(project, "vendor", "inner")
+        Dir.mkdir_p(nested)
+        File.write(File.join(nested, "shard.lock"), "version: 2.0\nshards: {}\n")
+
+        scan = ShardsModified.scan(project, depth: 0)
+        scan.reports.map(&.project_dir).should eq([project])
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "collects a broken project as an error and checks the rest" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        broken = File.join(root, "broken")
+        Dir.mkdir_p(broken)
+        File.write(File.join(broken, "shard.lock"), "version: 2.0\nshards: [")
+
+        scan = ShardsModified.scan(root)
+        scan.reports.map(&.project_dir).should eq([project])
+        scan.errors.size.should eq(1)
+        dir, message = scan.errors.first
+        dir.should eq(broken)
+        message.should contain("cannot parse")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "raises when the tree holds no projects" do
+      root, _project = fixture_project
+      begin
+        FileUtils.rm_rf(File.join(root, "project"))
+        expect_raises(ShardsModified::Error) do
+          ShardsModified.scan(root)
+        end
+      ensure
+        FileUtils.rm_rf(root)
+      end
+    end
+  end
+
   describe "format" do
+    it "keeps a space between a 10-letter status and the shard name" do
+      text = ShardsModified.format(ShardsModified::Report.new("/p", "/p/shard.lock", [
+        ShardsModified::ShardCheck.new("pg", ShardsModified::Status::NoCache, version: "0.27.0"),
+      ]))
+      text.should contain("  unverified pg (0.27.0)")
+    end
     it "quiet output lists only the names of modified shards" do
       root, project = fixture_project
       begin
@@ -413,6 +580,68 @@ describe ShardsModified do
         text.should contain("1 of 1 shards modified")
         text.should contain("MODIFIED")
         text.should contain("modified:")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "keeps the classic layout for a scan of a single project" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        File.write(File.join(project, "lib", "widget", "hello.cr"), "puts 42\n")
+        scan = ShardsModified.scan(root)
+        ShardsModified.format(scan, quiet: true).should eq("widget\n")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "lists modified shards with their project in a quiet scan" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        add_clean_project(root, "app2")
+        File.write(File.join(project, "lib", "widget", "hello.cr"), "puts 42\n")
+        text = ShardsModified.format(ShardsModified.scan(root), quiet: true)
+        text.should eq("#{project}: widget\n")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "summarizes the projects of a scan" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        app2 = add_clean_project(root, "app2")
+        File.write(File.join(project, "lib", "widget", "hello.cr"), "puts 42\n")
+        text = ShardsModified.format(ShardsModified.scan(root))
+        text.should contain("#{root} - 2 projects, searched 5 levels deep")
+        text.should contain("MODIFIED  #{project}")
+        text.should contain("ok        #{app2}")
+        text.should contain("1 of 2 projects modified")
+      ensure
+        ShardsModified.cache_root = nil
+        FileUtils.rm_rf(root)
+      end
+    end
+
+    it "shows a broken project and the unverified count in a scan" do
+      root, project = fixture_project
+      begin
+        ShardsModified.cache_root = File.join(root, "cache")
+        add_clean_project(root, "app2")
+        broken = File.join(root, "broken")
+        Dir.mkdir_p(broken)
+        File.write(File.join(broken, "shard.lock"), "version: 2.0\nshards: [")
+        text = ShardsModified.format(ShardsModified.scan(root))
+        text.should contain("ok        #{project}")
+        text.should contain("error     #{broken} - cannot parse")
+        text.should contain("all 2 projects match their locked remote versions (1 could not be checked)")
       ensure
         ShardsModified.cache_root = nil
         FileUtils.rm_rf(root)

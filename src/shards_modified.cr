@@ -13,6 +13,9 @@ require "digest/sha1"
 # blob hashes computed locally — offline and read-only. Older layouts
 # where lib/<name> is a full git clone are verified through git status
 # and HEAD-vs-locked-revision comparison instead.
+#
+# `scan` walks a directory tree (by default five levels deep), checks
+# every Crystal project it finds and aggregates the reports.
 module ShardsModified
   VERSION = {{ env("SHARD_VERSION") || "0.1.0" }}
 
@@ -112,6 +115,32 @@ module ShardsModified
 
     def modified : Array(ShardCheck)
       checks.select(&.modified?)
+    end
+  end
+
+  # ------------------------------------------------------------------
+  # Recursive scan
+  # ------------------------------------------------------------------
+
+  # How many levels below the given directory `scan` looks for projects
+  # unless told otherwise.
+  DEFAULT_DEPTH = 5
+
+  # One recursive run over a directory tree: a report per project found,
+  # plus the projects that could not be checked and the reason why.
+  struct Scan
+    getter root : String
+    getter depth : Int32
+    getter reports : Array(Report)
+    getter errors : Array({String, String}) # {project dir, message}
+
+    def initialize(@root : String, @depth : Int32,
+                   @reports : Array(Report), @errors : Array({String, String}))
+    end
+
+    # All modified shards across all reports.
+    def modified : Array(ShardCheck)
+      reports.flat_map(&.modified)
     end
   end
 
@@ -460,6 +489,63 @@ module ShardsModified
   # Entry point
   # ------------------------------------------------------------------
 
+  # Check every Crystal project under `root`, down to `depth` levels
+  # below it (the root itself is level 0). Projects that cannot be
+  # checked are collected in `Scan#errors` instead of aborting the run.
+  def self.scan(root : String, remote : Bool = false, depth : Int32 = DEFAULT_DEPTH) : Scan
+    dir = File.expand_path(root)
+    raise Error.new("#{root}: not a directory") unless Dir.exists?(dir)
+
+    projects = find_projects(dir, depth)
+    if projects.empty?
+      levels = depth > 0 ? "up to #{depth} level#{depth == 1 ? "" : "s"} deep" : "depth 0"
+      raise Error.new("no Crystal projects (shard.lock or lib/.shards.info) found under #{dir} - searched #{levels}")
+    end
+
+    reports = [] of Report
+    errors = [] of {String, String}
+    projects.each do |project|
+      begin
+        reports << check(project, remote)
+      rescue ex : Error
+        errors << {project, ex.message.to_s}
+      end
+    end
+    Scan.new(dir, depth, reports, errors)
+  end
+
+  # Every Crystal project (a directory holding shard.lock or
+  # lib/.shards.info) under `root`, itself included, down to `depth`
+  # levels below it. Hidden directories, symlinks and lib/ directories
+  # (where shards installs its dependencies - copies, not projects) are
+  # not searched. The result follows sorted path order.
+  def self.find_projects(root : String, depth : Int32 = DEFAULT_DEPTH) : Array(String)
+    projects = [] of String
+    collect_projects(File.expand_path(root), depth, projects)
+    projects
+  end
+
+  private def self.collect_projects(dir : String, depth : Int32,
+                                    projects : Array(String)) : Nil
+    projects << dir if project?(dir)
+    return if depth <= 0
+
+    Dir.children(dir).sort.each do |name|
+      next if name.starts_with?('.') || name == "lib"
+      path = File.join(dir, name)
+      next if File.symlink?(path)
+      next unless Dir.exists?(path)
+      collect_projects(path, depth - 1, projects)
+    end
+  rescue File::Error
+    # unreadable directory - skip it, keep scanning the rest
+  end
+
+  private def self.project?(dir : String) : Bool
+    File.exists?(File.join(dir, "shard.lock")) ||
+      File.exists?(File.join(dir, "lib", ".shards.info"))
+  end
+
   def self.check(project_dir : String, remote : Bool = false) : Report
     dir = File.expand_path(project_dir)
     raise Error.new("#{project_dir}: not a directory") unless Dir.exists?(dir)
@@ -641,7 +727,9 @@ module ShardsModified
             when Status::PathDep  then ANSI[:dim]
             else                       ANSI[:yellow]
             end
-          io << "  " << paint(color, code, pad(word, 10)) << check.name
+          # pad to 9 plus a separator: a 10-letter word ("unverified")
+          # would otherwise run straight into the shard name
+          io << "  " << paint(color, code, pad(word, 9)) << ' ' << check.name
           if version = check.version
             io << " (" << version << ")"
           end
@@ -669,16 +757,106 @@ module ShardsModified
     end
   end
 
-  private def self.show_changes(io, changes : Array(FileChange), color : Bool) : Nil
+  # A scan of several projects: one status line per project, then the
+  # shards that need attention (clean and path-dep ones are not listed).
+  # A scan that checked exactly one project keeps the classic
+  # single-project layout of `format(report)`.
+  def self.format(scan : Scan, quiet : Bool = false, color : Bool = false) : String
+    reports = scan.reports
+    return format(reports.first, quiet: quiet, color: color) if reports.size == 1 && scan.errors.empty?
+
+    String.build do |io|
+      if quiet
+        reports.each do |report|
+          report.modified.each do |check|
+            io << report.project_dir << ": " << check.name << '\n'
+          end
+        end
+        next
+      end
+
+      io << paint(color, ANSI[:bold], scan.root)
+      io << " - " << (reports.size + scan.errors.size) << " projects, searched "
+      io << scan.depth << " level#{scan.depth == 1 ? "" : "s"} deep\n\n"
+
+      reports.each { |report| show_project(io, report, color) }
+      scan.errors.each do |dir, message|
+        io << "  " << paint(color, ANSI[:yellow], pad("error", 9)) << ' ' << dir << " - " << message << '\n'
+      end
+
+      unless reports.empty?
+        io << '\n'
+        total = reports.size
+        modified_count = reports.count(&.modified.any?)
+        unverified_count = total - modified_count - reports.count { |report| verified_clean?(report) }
+        io << if modified_count.zero? && unverified_count.zero?
+                paint(color, ANSI[:green], "all #{total} projects match their locked remote versions")
+              elsif modified_count.zero?
+                paint(color, ANSI[:yellow], "no modified shards in #{total} projects")
+              else
+                paint(color, ANSI[:red], "#{modified_count} of #{total} projects modified")
+              end
+        notes = [] of String
+        notes << "#{unverified_count} unverified" if unverified_count > 0
+        notes << "#{scan.errors.size} could not be checked" unless scan.errors.empty?
+        io << paint(color, ANSI[:yellow], " (#{notes.join(", ")})") unless notes.empty?
+        io << '\n'
+      end
+    end
+  end
+
+  # A project whose every shard was verified clean (path dependencies
+  # are skipped, so they do not count against it).
+  private def self.verified_clean?(report : Report) : Bool
+    report.checks.all? { |check| check.status == Status::Clean || check.status == Status::PathDep }
+  end
+
+  # One project of a multi-project scan.
+  private def self.show_project(io, report : Report, color : Bool) : Nil
+    word, code =
+      if report.modified.any?
+        {"MODIFIED", ANSI[:red]}
+      elsif verified_clean?(report)
+        {"ok", ANSI[:green]}
+      else
+        {"unverified", ANSI[:yellow]}
+      end
+    io << "  " << paint(color, code, pad(word, 9)) << ' ' << report.project_dir
+    if lock_path = report.lock_path
+      io << " (" << File.basename(lock_path) << ": " << report.checks.size << " shards)"
+    end
+    io << '\n'
+
+    report.checks.each do |check|
+      next if check.status == Status::Clean || check.status == Status::PathDep
+      detail_code = check.modified? ? ANSI[:red] : ANSI[:yellow]
+      io << "    " << paint(color, detail_code, pad(STATUS_WORDS[check.status], 9)) << ' ' << check.name
+      if version = check.version
+        io << " (" << version << ")"
+      end
+      if detail = check.note || status_detail(check)
+        io << " - " << detail
+      end
+      io << '\n'
+      next unless check.modified?
+      show_changes(io, check.changes, color, "      ")
+      if remote_note = check.remote_note
+        io << "      " << pad("remote:", 12) << remote_note << '\n'
+      end
+    end
+  end
+
+  private def self.show_changes(io, changes : Array(FileChange), color : Bool,
+                                indent : String = "    ") : Nil
     changes.first(10).each do |change|
-      io << "    " << pad("#{change.label}:", 12) << change.path
+      io << indent << pad("#{change.label}:", 12) << change.path
       if note = change.note
         io << " (" << note << ")"
       end
       io << '\n'
     end
     if changes.size > 10
-      io << "    " << pad("...", 12) << (changes.size - 10) << " more\n"
+      io << indent << pad("...", 12) << (changes.size - 10) << " more\n"
     end
   end
 
